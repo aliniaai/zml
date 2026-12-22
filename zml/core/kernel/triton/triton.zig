@@ -9,6 +9,7 @@ pub const Builder = triton_builder.Builder;
 pub const Value = triton_builder.Value;
 pub const DType = triton_builder.DType;
 pub const FinishError = triton_builder.FinishError;
+pub const ArgSpec = triton_builder.ArgSpec;
 
 const Compiler = @import("../../Compiler.zig");
 const DataType = @import("../../dtype.zig").DataType;
