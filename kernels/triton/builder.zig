@@ -259,6 +259,15 @@ pub const ArgSpec = struct {
         tensor: struct { []const i64, DType },
         ptr_opts: PtrOpts,
         scalar_opts: ScalarOpts,
+        /// A host-built TMA descriptor (XLA builds the CUtensorMap from the operand at launch):
+        /// !tt.tensordesc<block x dtype> with tt.tma_descriptor = attr (#triton_xla.tma_descriptor<...>).
+        tma: TmaOpts,
+    };
+
+    pub const TmaOpts = struct {
+        dtype: DType,
+        block: []const i64,
+        attr: []const u8,
     };
 
     pub const PtrOpts = struct {
@@ -546,6 +555,7 @@ pub const Builder = struct {
                     .ptr => .{ .ptr = inner },
                     .scalar => .{ .scalar = inner },
                     .tensor => .{ .tensor = inner },
+                    .tma => .{ .tma = inner },
                     .ptr_opts => .{ .ptr_opts = .{
                         .dtype = inner.dtype,
                         .address_space = if (@hasField(@TypeOf(inner), "address_space")) inner.address_space else 1,
@@ -589,6 +599,7 @@ pub const Builder = struct {
                 .scalar => |dt| dt.toMlir(ctx),
                 .scalar_opts => |s| s.dtype.toMlir(ctx),
                 .tensor => |t| .rankedTensor(t[0], t[1].toMlir(ctx)),
+                .tma => |t| ttir.tensorDescType(t.block, t.dtype.toMlir(ctx), null),
             };
             a_loc.* = unknown_loc.named(ctx, a.name);
         }
@@ -611,6 +622,10 @@ pub const Builder = struct {
                     .dict(ctx, &.{.named(ctx, "tt.divisibility", .int(ctx, .i32, v))})
                 else
                     empty_dict,
+                .tma => |t| .dict(ctx, &.{.named(ctx, "tt.tma_descriptor", mlir.Attribute.parse(blk: {
+                    @constCast(ctx).setAllowUnregisteredDialects(true);
+                    break :blk ctx;
+                }, t.attr) catch @panic("bad tt.tma_descriptor attribute"))}),
                 else => empty_dict,
             };
             if (attr.* != empty_dict) any_arg_attr = true;

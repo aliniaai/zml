@@ -66,6 +66,7 @@ pub const triton = struct {
     pub const Value = triton_builder.Value;
     pub const DType = triton_builder.DType;
     pub const FinishError = triton_builder.FinishError;
+    pub const ArgSpec = triton_builder.ArgSpec;
 
     pub fn newContext() std.mem.Allocator.Error!*mlir.Context {
         return makeKernelContext(&triton_builder.dialects_needed);
