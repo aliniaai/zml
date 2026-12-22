@@ -15,6 +15,13 @@ pub const Client = opaque {
     pub const CompileError = std.mem.Allocator.Error || error{InvalidMlirBytecodeVersion} || pjrt.ApiError;
 
     pub fn compile(client: *const pjrt.Client, api: *const pjrt.Api, allocator: std.mem.Allocator, io: std.Io, module: *const mlir.Module, compile_options_pb: []const u8) CompileError!*pjrt.LoadedExecutable {
+        const bytecode = try portableArtifact(api, allocator, module);
+        defer allocator.free(bytecode);
+        return compileBytes(client, api, io, bytecode, compile_options_pb);
+    }
+
+    /// The portable StableHLO artifact `compile` hands to PJRT (caller owns it).
+    pub fn portableArtifact(api: *const pjrt.Api, allocator: std.mem.Allocator, module: *const mlir.Module) CompileError![]u8 {
         var version_buf: [64]u8 = undefined;
         const stablehlo_version = blk: {
             if (api.stablehloCurrentVersion()) |requested_version| {
@@ -38,9 +45,13 @@ pub const Client = opaque {
                 else => |e| e,
             };
         };
+        return serialized_buffer.toOwnedSlice();
+    }
 
+    /// Compiles a portable artifact (from `portableArtifact`).
+    pub fn compileBytes(client: *const pjrt.Client, api: *const pjrt.Api, io: std.Io, bytecode: []const u8, compile_options_pb: []const u8) CompileError!*pjrt.LoadedExecutable {
         return @ptrCast(try client.compile(api, io, .{
-            .bytecode = serialized_buffer.written(),
+            .bytecode = bytecode,
             .bytecode_format = .mlir,
             .compile_options_pb = compile_options_pb,
         }));

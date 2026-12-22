@@ -75,6 +75,16 @@ fn mlirRegistry(io: std.Io) *mlir.DialectRegistry {
     return mlir_global_registry.?;
 }
 
+/// A persistent executable cache, consulted by `compile` after tracing (Blink patch).
+pub const ExeCache = struct {
+    ctx: *anyopaque,
+    /// key_material = { portable StableHLO bytes, CompileOptionsProto bytes }. Returns the
+    /// serialized executable (allocated with `allocator`) or null.
+    load: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, key_material: [2][]const u8) ?[]u8,
+    /// After a compile: the serialized executable (borrowed for the call).
+    store: *const fn (ctx: *anyopaque, key_material: [2][]const u8, serialized: []const u8) void,
+};
+
 pub const Options = struct {
     /// Incremented once after successful compilation.
     progress: std.Progress.Node = .none,
@@ -108,6 +118,8 @@ pub const Options = struct {
             string: []const u8,
         };
     };
+    /// null: compile as without the patch. Set: load from / store to this cache (see ExeCache).
+    exe_cache: ?ExeCache = null,
 };
 
 /// Errors surfaced while lowering and compiling a ZML program.
@@ -1088,14 +1100,50 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         break :blk options;
     };
 
-    return try pjrtx.Client.compile(
-        platform.pjrt_client,
-        platform.pjrt_api,
-        compiler.allocator,
-        compiler.io,
-        compiler.module,
-        try upb.serialize(options, upb_arena),
-    );
+    const options_pb = try upb.serialize(options, upb_arena);
+    const cache = opts.exe_cache orelse {
+        const loaded_executable = try pjrtx.Client.compile(
+            platform.pjrt_client,
+            platform.pjrt_api,
+            compiler.allocator,
+            compiler.io,
+            compiler.module,
+            options_pb,
+        );
+        return loaded_executable;
+    };
+
+    const api = platform.pjrt_api;
+    const portable = try pjrtx.Client.portableArtifact(api, compiler.allocator, compiler.module);
+    defer compiler.allocator.free(portable);
+    const key_material: [2][]const u8 = .{ portable, options_pb };
+
+    if (cache.load(cache.ctx, compiler.allocator, key_material)) |serialized| {
+        defer compiler.allocator.free(serialized);
+        if (platform.pjrt_client.deserializeAndLoad(api, serialized)) |loaded| {
+            return loaded;
+        } else |err| {
+            log.err("exe_cache: deserializing a cached executable ({d} B) failed: {}; compiling", .{ serialized.len, err });
+        }
+    }
+
+    const loaded_executable = try pjrtx.Client.compileBytes(platform.pjrt_client, api, compiler.io, portable, options_pb);
+    errdefer loaded_executable.deinit(api);
+
+    if (loaded_executable.executable(api)) |executable| {
+        defer executable.deinit(api);
+        if (executable.serialize(api)) |result| {
+            var serialized = result;
+            defer serialized.deinit();
+            cache.store(cache.ctx, key_material, serialized.bytes);
+        } else |err| {
+            log.err("exe_cache: serializing the executable failed: {}; not stored", .{err});
+        }
+    } else |err| {
+        log.err("exe_cache: getting the executable failed: {}; not stored", .{err});
+    }
+
+    return loaded_executable;
 }
 
 fn handleCompilationError(compiler: *Compiler, io: std.Io, allocator: std.mem.Allocator, opts: Options, err: anyerror, msg: []const u8) void {
