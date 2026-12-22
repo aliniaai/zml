@@ -22,6 +22,7 @@ pub const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightP
 pub const stablehlo = @import("zml/kernels/moe/stablehlo");
 pub const tcl = @import("zml/kernels/moe/tcl");
 pub const triton = @import("zml/kernels/moe/triton");
+pub const xegpu = @import("zml/kernels/moe/xegpu");
 
 const log = std.log.scoped(.@"zml/moe");
 
@@ -38,6 +39,7 @@ pub const Backend = enum {
     metal,
     tcl,
     oneapi,
+    xegpu,
 
     pub fn auto(platform: *const zml.Platform, scheme: ?Quantization.Scheme, dtype: zml.DataType) !Backend {
         return switch (platform.target) {
@@ -66,11 +68,17 @@ pub const Backend = enum {
                 };
             },
             .oneapi => b: {
-                if (oneapiSyclMoeDisabled()) break :b .triton;
-                const s = scheme orelse break :b if (dtype == .bf16) .oneapi else .triton;
+                if (oneapiUseSyclMoe()) {
+                    const s = scheme orelse break :b if (dtype == .bf16) .oneapi else .xegpu;
+                    break :b switch (s) {
+                        .fp8_block128, .fp8_per_tensor, .fp8_per_channel => if (dtype == .f8e4m3fn) .oneapi else .xegpu,
+                        .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .xegpu,
+                    };
+                }
+                const s = scheme orelse break :b if (dtype == .bf16 or dtype == .f16 or dtype == .f32) .xegpu else error.UnsupportedQuantization;
                 break :b switch (s) {
-                    .fp8_block128, .fp8_per_tensor, .fp8_per_channel => if (dtype == .f8e4m3fn) .oneapi else .triton,
-                    .fp8_block32, .mxfp4, .nvfp4, .mxfp8 => .triton,
+                    .fp8_block128, .fp8_per_tensor, .fp8_per_channel, .fp8_block32, .mxfp8 => if (dtype == .f8e4m3fn or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
+                    .mxfp4, .nvfp4 => if (dtype == .f4e2m1 or dtype == .u8 or dtype == .i8) .xegpu else .stablehlo,
                 };
             },
             .tpu => if (scheme == null) .mosaic_tpu else error.UnsupportedQuantization,
@@ -107,7 +115,7 @@ pub const Backend = enum {
             .mosaic_tpu => platform.target == .tpu,
             .metal => platform.target == .metal,
             .tcl => platform.target == .furiosa,
-            .oneapi => platform.target == .oneapi,
+            .oneapi, .xegpu => platform.target == .oneapi,
         };
     }
 
@@ -120,7 +128,7 @@ pub const Backend = enum {
                 .nvfp4 => .{ .gate_up = .row_interleaved_1, .packing = .swizzled_scales },
                 else => error.UnsupportedQuantization,
             } else error.UnsupportedQuantization,
-            .mosaic_tpu, .metal, .tcl, .oneapi => .{ .gate_up = .concatenated, .packing = .plain },
+            .mosaic_tpu, .metal, .tcl, .oneapi, .xegpu => .{ .gate_up = .concatenated, .packing = .plain },
             .triton, .fly => if (scheme == .mxfp4) .{ .gate_up = .row_interleaved_1, .packing = .plain } else .{ .gate_up = .concatenated, .packing = .plain },
         };
     }
@@ -250,6 +258,7 @@ pub fn forwardMoe(
                 .metal => metal.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .tcl => tcl.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
                 .oneapi => oneapiFusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
+                .xegpu => xegpu.fusedExperts(args.input, routing, args.gate_up, args.down, args.opts),
             };
             return if (args.expert_axis) |axis| zml.ops.allReduceOnAxis(output, zml.Tensor.add, args.mesh, args.mesh.logical.axes.get(axis)) else output;
         }
@@ -306,10 +315,28 @@ pub fn forwardMoe(
     });
 }
 
-fn oneapiSyclMoeDisabled() bool {
-    const raw = std.c.getenv("ZML_ONEAPI_DISABLE_SYCL_MOE") orelse return false;
+fn envTruthy(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
     const val = std.mem.span(raw);
     return val.len > 0 and !std.mem.eql(u8, val, "0");
+}
+
+fn oneapiUseSyclMoe() bool {
+    if (envTruthy("ZML_ONEAPI_DISABLE_SYCL_MOE")) return false;
+    return envTruthy("ZML_ONEAPI_USE_SYCL_MOE");
+}
+
+fn oneapiFallback(
+    input: zml.Tensor,
+    routing: LocalRouting,
+    gate_up: nn.Linear,
+    down: nn.Linear,
+    opts: Options,
+) zml.Tensor {
+    if (xegpu.isSupported(input.dtype(), gate_up, down, opts)) {
+        return xegpu.fusedExperts(input, routing, gate_up, down, opts);
+    }
+    return stablehlo.fusedExperts(input, routing, gate_up, down, opts);
 }
 
 fn alignUp256(n: i64) i64 {
@@ -371,7 +398,7 @@ fn oneapiFusedExperts(
     opts: Options,
 ) zml.Tensor {
     if (input.dtype() != .bf16 or opts.quantize_input or opts.normalize.per_route_after_down != null) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
 
     const num_tokens = input.dim(.t);
@@ -380,20 +407,20 @@ fn oneapiFusedExperts(
     const w1 = gate_up.weight;
     const w2 = down.weight;
     if (w1.rank() != 3 or w2.rank() != 3) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
     const num_experts = w1.dim(0);
     const gate_up_n = w1.dim(1);
     const intermediate_size = w2.dim(2);
 
     if (num_tokens <= 0 or top_k <= 0 or num_experts <= 0 or hidden_size <= 0 or intermediate_size <= 0) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
     if (@rem(hidden_size, 32) != 0 or @rem(intermediate_size, 32) != 0) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
     if (w1.dim(2) != hidden_size or w2.dim(0) != num_experts or w2.dim(1) != hidden_size) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
 
     var activation_i32: i32 = 0;
@@ -402,7 +429,7 @@ fn oneapiFusedExperts(
     var act_bias: f32 = 0.0;
     switch (opts.activation) {
         .swiglu => |p| {
-            if (p.scale != null) return triton.fusedExperts(input, routing, gate_up, down, opts);
+            if (p.scale != null) return oneapiFallback(input, routing, gate_up, down, opts);
             activation_i32 = 0;
             if (p.limit) |lim| {
                 has_act_limit_i32 = 1;
@@ -415,15 +442,15 @@ fn oneapiFusedExperts(
         .gelu => activation_i32 = 3,
         .relu => activation_i32 = 4,
         .relu2 => |p| {
-            if (p.clamp != null) return triton.fusedExperts(input, routing, gate_up, down, opts);
+            if (p.clamp != null) return oneapiFallback(input, routing, gate_up, down, opts);
             activation_i32 = 5;
         },
-        .swiglu_step, .capped_swiglu => return triton.fusedExperts(input, routing, gate_up, down, opts),
+        .swiglu_step, .capped_swiglu => return oneapiFallback(input, routing, gate_up, down, opts),
     }
 
     const width_div = opts.activation.widthDivisor();
     if (gate_up_n != intermediate_size * width_div) {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
 
     const dummy_f32 = zml.Tensor.scalar(0, .f32).reshape(.{1});
@@ -433,7 +460,7 @@ fn oneapiFusedExperts(
 
     if (gate_up.quantization == null and down.quantization == null) {
         if (w1.dtype() != .bf16 or w2.dtype() != .bf16) {
-            return triton.fusedExperts(input, routing, gate_up, down, opts);
+            return oneapiFallback(input, routing, gate_up, down, opts);
         }
         weight_mode_i32 = 0;
     } else if (gate_up.quantization != null and down.quantization != null) {
@@ -445,23 +472,23 @@ fn oneapiFusedExperts(
             q1.swizzled_scales or q2.swizzled_scales or
             w1.dtype() != .f8e4m3fn or w2.dtype() != .f8e4m3fn)
         {
-            return triton.fusedExperts(input, routing, gate_up, down, opts);
+            return oneapiFallback(input, routing, gate_up, down, opts);
         }
         switch (q1.scheme) {
             .fp8_block128 => {
                 if (@rem(hidden_size, 128) != 0 or @rem(intermediate_size, 128) != 0 or @rem(gate_up_n, 128) != 0) {
-                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                    return oneapiFallback(input, routing, gate_up, down, opts);
                 }
                 const sd1 = q1.scales.dtype();
                 if (sd1 != q2.scales.dtype() or (sd1 != .f32 and sd1 != .bf16)) {
-                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                    return oneapiFallback(input, routing, gate_up, down, opts);
                 }
                 if (q1.scales.rank() != 3 or q1.scales.dim(0) != num_experts or
                     q1.scales.dim(1) != @divExact(gate_up_n, 128) or q1.scales.dim(2) != @divExact(hidden_size, 128) or
                     q2.scales.rank() != 3 or q2.scales.dim(0) != num_experts or
                     q2.scales.dim(1) != @divExact(hidden_size, 128) or q2.scales.dim(2) != @divExact(intermediate_size, 128))
                 {
-                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                    return oneapiFallback(input, routing, gate_up, down, opts);
                 }
                 weight_mode_i32 = if (sd1 == .f32) 1 else 2;
                 s1 = q1.scales;
@@ -471,7 +498,7 @@ fn oneapiFusedExperts(
                 const c1: i64 = @intCast(q1.scales.count());
                 const c2: i64 = @intCast(q2.scales.count());
                 if ((c1 != 1 and c1 != num_experts) or (c2 != 1 and c2 != num_experts)) {
-                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                    return oneapiFallback(input, routing, gate_up, down, opts);
                 }
                 weight_mode_i32 = 3;
                 s1 = q1.scales.convert(.f32).reshape(.{c1});
@@ -481,23 +508,23 @@ fn oneapiFusedExperts(
                 const c1: i64 = @intCast(q1.scales.count());
                 const c2: i64 = @intCast(q2.scales.count());
                 if (c1 != num_experts * gate_up_n or c2 != num_experts * hidden_size) {
-                    return triton.fusedExperts(input, routing, gate_up, down, opts);
+                    return oneapiFallback(input, routing, gate_up, down, opts);
                 }
                 weight_mode_i32 = 4;
                 s1 = q1.scales.convert(.f32).reshape(.{ num_experts, gate_up_n });
                 s2 = q2.scales.convert(.f32).reshape(.{ num_experts, hidden_size });
             },
-            else => return triton.fusedExperts(input, routing, gate_up, down, opts),
+            else => return oneapiFallback(input, routing, gate_up, down, opts),
         }
     } else {
-        return triton.fusedExperts(input, routing, gate_up, down, opts);
+        return oneapiFallback(input, routing, gate_up, down, opts);
     }
 
     var has_bias1_i32: i32 = 0;
     var b1: zml.Tensor = dummy_f32;
     if (gate_up.bias) |bias1| {
         if (bias1.rank() != 2 or bias1.dim(0) != num_experts or bias1.dim(1) != gate_up_n) {
-            return triton.fusedExperts(input, routing, gate_up, down, opts);
+            return oneapiFallback(input, routing, gate_up, down, opts);
         }
         has_bias1_i32 = 1;
         b1 = bias1.convert(.f32).reshape(.{ num_experts, gate_up_n });
@@ -507,7 +534,7 @@ fn oneapiFusedExperts(
     var b2: zml.Tensor = dummy_f32;
     if (down.bias) |bias2| {
         if (bias2.rank() != 2 or bias2.dim(0) != num_experts or bias2.dim(1) != hidden_size) {
-            return triton.fusedExperts(input, routing, gate_up, down, opts);
+            return oneapiFallback(input, routing, gate_up, down, opts);
         }
         has_bias2_i32 = 1;
         b2 = bias2.convert(.f32).reshape(.{ num_experts, hidden_size });
@@ -538,4 +565,34 @@ fn oneapiFusedExperts(
         .{ .has_side_effect = false },
     );
     return results[0];
+}
+
+test "Backend.xegpu contract" {
+    var cpu_platform: zml.Platform = undefined;
+    cpu_platform.target = .cpu;
+    var oneapi_platform: zml.Platform = undefined;
+    oneapi_platform.target = .oneapi;
+
+    try std.testing.expect(!Backend.xegpu.isAvailable(&cpu_platform));
+    try std.testing.expect(Backend.xegpu.isAvailable(&oneapi_platform));
+    try std.testing.expect(Backend.oneapi.isAvailable(&oneapi_platform));
+
+    const plain_concat: ExpertsLayout = .{ .gate_up = .concatenated, .packing = .plain };
+    try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(null));
+    inline for (std.enums.values(Quantization.Scheme)) |scheme| {
+        try std.testing.expectEqual(plain_concat, try Backend.xegpu.expertsLayout(scheme));
+    }
+
+    if (!oneapiUseSyclMoe()) {
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .bf16));
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f16));
+        try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, null, .f32));
+        for ([_]Quantization.Scheme{ .fp8_per_tensor, .fp8_per_channel, .fp8_block128, .fp8_block32, .mxfp8 }) |scheme| {
+            try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f8e4m3fn));
+        }
+        for ([_]Quantization.Scheme{ .mxfp4, .nvfp4 }) |scheme| {
+            try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .f4e2m1));
+            try std.testing.expectEqual(Backend.xegpu, try Backend.auto(&oneapi_platform, scheme, .u8));
+        }
+    }
 }
