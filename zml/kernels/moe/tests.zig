@@ -1013,3 +1013,38 @@ test "Mosaic TPU square projections use standard Linear weight layout" {
         },
     }, .{});
 }
+
+test "OneAPI compatibility matrix" {
+    const platform = zml.testing.env();
+    const pipeline: Pipeline = .{ .platform = platform };
+
+    // Exercises the Phase 1 __oneapi$moe_forward SYCL bridge across BF16 and FP8
+    // quantization schemes (with unrouted -1 slots, biases, and both placements)
+    // plus the #1319 relu2.clamp fallback guard.
+    try pipeline.run(std.testing.io, std.testing.allocator, .oneapi, .{
+        .formats = &.{
+            .{},
+            .{ .scheme = .fp8_per_tensor },
+            .{ .scheme = .fp8_per_channel },
+            .{ .scheme = .fp8_block128 },
+            .{ .scheme = .fp8_block128, .bf16_scales = true },
+        },
+        .activations = &.{
+            .{ .swiglu = .{} },
+            .{ .swiglu = .{ .limit = 0.25, .bias = 1 } },
+            .geglu_tanh,
+            .silu,
+            .gelu,
+            .relu,
+            .{ .relu2 = .{} },
+            .{ .relu2 = .{ .clamp = 0.5 } },
+        },
+        .placements = &.{ .before_down, .after_down },
+        .biases = &.{ false, true },
+        .shapes = &.{
+            .{},
+            .{ .tokens = 17, .topk = 2, .unrouted = true },
+            .{ .tokens = 34, .topk = 3 },
+        },
+    }, .{});
+}

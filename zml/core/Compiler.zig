@@ -1047,15 +1047,17 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_ftz", true, upb_arena);
             },
             .oneapi => {
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", 0, upb_arena);
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "CUBLASLT,CUSTOM_CALL,FUSION", upb_arena);
+                // OneAPI (.oneapi) defaults to xla_gpu_autotune_level=0 because
+                // oneDNN 3.14.1 Xe2 Gemmstone already selects its optimal rank-0
+                // kernel without profiling overhead, while honoring an opt-in
+                // ZML_ONEAPI_AUTOTUNE_LEVEL override when explicit tuning is wanted.
+                const oneapi_autotune_level: i64 = if (std.c.getenv("ZML_ONEAPI_AUTOTUNE_LEVEL")) |raw|
+                    std.fmt.parseInt(i64, std.mem.span(raw), 10) catch 0
+                else
+                    0;
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_autotune_level", oneapi_autotune_level, upb_arena);
+                try setXlaOverrideFlag(overrides_map, "xla_gpu_enable_command_buffer", "COLLECTIVES_KERNEL,COLLECTIVES,CUBLASLT,CUSTOM_CALL,FUSION", upb_arena);
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_command_buffer_scheduling_mode", "CONCURRENT", upb_arena);
-                // FIXME: Probably a problem in the Intel plugin.
-                // Small SYCL graphs consume device memory outside the XLA buffer pool.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_graph_min_graph_size", 16, upb_arena);
-
-                // Grouped GEMM still needs a oneDNN lowering.
-                try setXlaOverrideFlag(overrides_map, "xla_gpu_experimental_use_ragged_dot_grouped_gemm", false, upb_arena);
             },
             else => {},
         }
@@ -1079,8 +1081,19 @@ fn compileModuleToPjrtExecutable(compiler: *Compiler, opts: Options) !*pjrt.Load
         }
 
         switch (platform.target) {
-            .rocm, .cuda, .oneapi => if (std.c.getenv("ZML_AUTOTUNE_CACHE_DIR")) |path| {
+            .rocm, .cuda => if (std.c.getenv("ZML_AUTOTUNE_CACHE_DIR")) |path| {
                 try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path), upb_arena);
+            },
+            .oneapi => {
+                const oneapi_autotune_level: i64 = if (std.c.getenv("ZML_ONEAPI_AUTOTUNE_LEVEL")) |raw|
+                    std.fmt.parseInt(i64, std.mem.span(raw), 10) catch 0
+                else
+                    0;
+                if (std.c.getenv("ZML_AUTOTUNE_CACHE_DIR")) |path| {
+                    try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", std.mem.span(path), upb_arena);
+                } else if (oneapi_autotune_level > 0) {
+                    try setXlaOverrideFlag(overrides_map, "xla_gpu_per_fusion_autotune_cache_dir", "/tmp/zml-oneapi-autotune-cache", upb_arena);
+                }
             },
             else => {},
         }
