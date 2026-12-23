@@ -106,6 +106,8 @@ pub const Options = struct {
     xla_dump_hlo_pass_re: ?[]const u8 = null,
     xla_dump_emitter_re: ?[]const u8 = null,
     xla_flags_override: []const FlagOverride = &.{},
+    /// null: compile as without the patch. Set: load from / store to this cache (see ExeCache).
+    exe_cache: ?ExeCache = null,
 
     pub const FlagOverride = struct {
         name: []const u8,
@@ -118,8 +120,6 @@ pub const Options = struct {
             string: []const u8,
         };
     };
-    /// null: compile as without the patch. Set: load from / store to this cache (see ExeCache).
-    exe_cache: ?ExeCache = null,
 };
 
 /// Errors surfaced while lowering and compiling a ZML program.
